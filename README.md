@@ -40,6 +40,152 @@ vault secrets enable -path=prod pki
 #     ENGINE  ACTION TARGET       TYPE
 ```
 
+---
+
+## 🏗️ System Architecture
+
+Vault operates as a **three-layer system**. Every operation flows through all three layers.
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                      CLIENT REQUEST                              │
+│                 (vault kv get secret/myapp)                      │
+└─────────────────────────────────────────────────────────────────┘
+                               │
+                               ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                                                                  │
+│  ┌───────────────────────────────────────────────────────────┐  │
+│  │                    LAYER 1: HTTP API                      │  │
+│  │  • Receives REST requests                                 │  │
+│  │  • Routes to appropriate handler                          │  │
+│  └───────────────────────────────────────────────────────────┘  │
+│                               │                                  │
+│                               ▼                                  │
+│  ┌───────────────────────────────────────────────────────────┐  │
+│  │                 LAYER 2: SECURITY BARRIER                 │  │
+│  │  • Authentication (WHO are you?)                          │  │
+│  │  • Authorization (WHAT can you do?)                       │  │
+│  │  • Encryption/Decryption (master key in memory)           │  │
+│  └───────────────────────────────────────────────────────────┘  │
+│                               │                                  │
+│                               ▼                                  │
+│  ┌───────────────────────────────────────────────────────────┐  │
+│  │                 LAYER 3: STORAGE BACKEND                  │  │
+│  │  • Persistent storage (encrypted at rest)                 │  │
+│  │  • Raft (integrated) or Consul                            │  │
+│  │  • NEVER sees plaintext                                   │  │
+│  └───────────────────────────────────────────────────────────┘  │
+│                                                                  │
+│                           VAULT SERVER                           │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**Key Insight:** The Security Barrier is where the magic happens. When Vault is sealed, the barrier is locked. When unsealed, data flows through it for encryption/decryption.
+
+---
+
+## 🔄 The Five Categories & Their Relationships
+
+Vault organizes functionality into five interconnected domains:
+
+```
+                        ┌─────────────┐
+                        │    AUTH     │
+                        │  (Prove ID) │
+                        └──────┬──────┘
+                               │ creates
+                               ▼
+                        ┌─────────────┐
+                        │   TOKENS    │◄──────┐
+                        │  (Identity) │       │
+                        └──────┬──────┘       │
+                               │ have         │ (dynamic secrets
+                               ▼              │  create leases)
+                        ┌─────────────┐       │
+                        │  POLICIES   │       │
+                        │  (Permit)   │       │
+                        └──────┬──────┘       │
+                               │ allow        │
+                               ▼              │
+                        ┌─────────────┐       │
+                        │   SECRETS   │───────┤
+                        │  (Data)     │       │
+                        └──────┬──────┘       │
+                               │ produce      │
+                               ▼              │
+                        ┌─────────────┐       │
+                        │   LEASES    │───────┘
+                        │  (Time)     │ expire/revoke
+                        └─────────────┘
+```
+
+### Category → E.A.T. Engine Mapping
+
+| Category | Question Answered | CLI Engine | Example Command |
+|----------|-------------------|------------|-----------------|
+| **Auth** | WHO are you? | `vault auth` | `vault auth enable approle` |
+| **Tokens** | WHAT identity? | `vault token` | `vault token create -policy=myapp` |
+| **Policies** | WHAT can you do? | `vault policy` | `vault policy write myapp policy.hcl` |
+| **Secrets** | WHERE is data? | `vault secrets`, `vault kv` | `vault kv get secret/myapp` |
+| **Leases** | HOW LONG? | `vault lease` | `vault lease renew <lease_id>` |
+
+### Workflow: From Authentication to Secret Access
+
+```
+Step 1: AUTHENTICATE          Step 2: TOKEN ISSUED         Step 3: POLICY CHECK
+──────────────────────        ────────────────────         ──────────────────────
+┌──────────────────┐          ┌──────────────────┐         ┌──────────────────┐
+│ vault login      │   ───►   │ Token created    │   ───►  │ Token has        │
+│ -method=approle  │          │ with policies    │         │ policy "myapp"   │
+│ role_id=x        │          │ ["myapp"]        │         │ attached         │
+│ secret_id=y      │          │                  │         │                  │
+└──────────────────┘          └──────────────────┘         └──────────────────┘
+
+Step 4: ACCESS SECRET         Step 5: LEASE CREATED        Step 6: CLEANUP
+─────────────────────         ────────────────────         ────────────────
+┌──────────────────┐          ┌──────────────────┐         ┌──────────────────┐
+│ vault read       │   ───►   │ Lease tracks     │   ───►  │ Lease expires    │
+│ database/creds/  │          │ credential with  │         │ Vault revokes    │
+│ readonly         │          │ TTL and ID       │         │ DB credentials   │
+└──────────────────┘          └──────────────────┘         └──────────────────┘
+```
+
+---
+
+## 📊 Data Transformation Patterns
+
+### Pattern 1: Static Secrets (KV Engine)
+
+```
+WRITE:  {"password": "s3cr3t"}  ───►  [Barrier Encrypts]  ───►  Encrypted blob
+READ:   Encrypted blob          ───►  [Barrier Decrypts]  ───►  {"password": "s3cr3t"}
+```
+
+### Pattern 2: Dynamic Secrets (Database Engine)
+
+```
+REQUEST:  Client asks for credentials
+          ───►  Vault generates username/password
+          ───►  Vault runs CREATE ROLE on database
+          ───►  Client receives credentials + lease_id
+
+EXPIRY:   Lease expires or revoked
+          ───►  Vault runs DROP ROLE on database
+          ───►  Credentials no longer valid
+```
+
+### Pattern 3: Transit Encryption
+
+```
+ENCRYPT:  "secret data" (base64)  ───►  "vault:v1:ciphertext..."
+DECRYPT:  "vault:v1:ciphertext"   ───►  "secret data" (base64)
+ROTATE:   New key version created, old ciphertext still decryptable
+REWRAP:   "vault:v1:old..."       ───►  "vault:v2:new..."
+```
+
+[View Complete Architecture Guide →](docs/architecture.md)
+
 ### The Seven Invariants
 
 Universal truths that govern ALL Vault behavior:
@@ -58,22 +204,26 @@ Universal truths that govern ALL Vault behavior:
 
 ```
 vault-cli-mastery-book/
-├── cheatsheets/           # Quick reference guides
-│   ├── eat-framework.md   # E.A.T. grammar reference
-│   ├── seven-invariants.md
-│   └── cli-commands.md
-├── examples/              # Working code examples
-│   ├── auth/              # Authentication methods
-│   ├── secrets-engines/   # KV, PKI, Database, Transit
-│   ├── policies/          # HCL policy templates
-│   ├── tokens/            # Token management
-│   ├── leases/            # Lease operations
-│   ├── transit/           # Encryption as a service
-│   └── troubleshooting/   # Debug scripts
-├── labs/                  # Hands-on exercises
-├── scripts/               # Automation scripts
-├── diagrams/              # Architecture diagrams
-└── docs/                  # Additional documentation
+├── cheatsheets/               # Quick reference guides
+│   ├── eat-framework.md       # E.A.T. grammar reference
+│   ├── seven-invariants.md    # Universal truths
+│   ├── category-relationships.md  # How categories connect
+│   └── cli-commands.md        # Copy-paste commands
+├── docs/                      # Deep-dive documentation
+│   ├── architecture.md        # Complete system architecture
+│   └── certification-prep.md  # Exam study guide
+├── examples/                  # Working code examples
+│   ├── auth/                  # Authentication methods
+│   ├── secrets-engines/       # KV, PKI, Database, Transit
+│   ├── policies/              # HCL policy templates
+│   └── transit/               # Encryption as a service
+├── scenarios/                 # Real-world scenarios
+│   ├── incidents/             # Production incidents & postmortems
+│   ├── troubleshooting/       # Debug guides
+│   ├── migrations/            # Migration playbooks
+│   └── production-patterns/   # Best practices
+├── labs/                      # Hands-on exercises
+└── scripts/                   # Automation scripts
 ```
 
 ---
@@ -133,6 +283,48 @@ vault kv get demo/myapp
 | Ch. 39 | Token Management | [`examples/tokens/`](examples/tokens/) |
 | Appendix F | Emergency Runbooks | [`scripts/emergency/`](scripts/emergency/) |
 | Appendix K | Cert Prep | [`docs/certification-prep.md`](docs/certification-prep.md) |
+
+---
+
+## 🚨 Real-World Scenarios
+
+Learn from production experience before it happens to you.
+
+### Incidents & Postmortems
+
+| Incident | Impact | Lesson |
+|----------|--------|--------|
+| [Roblox Outage](scenarios/incidents/real-world-incidents.md#incident-1-the-roblox-outage-october-2021) | 73-hour outage | Use Integrated Storage over Consul |
+| [Leaked Root Token](scenarios/incidents/real-world-incidents.md#incident-2-the-leaked-root-token) | Full compromise | Never use root token in production |
+| [Certificate Expiry](scenarios/incidents/real-world-incidents.md#incident-3-the-certificate-expiry-cascade) | $2.1M lost | Monitor PKI certificate TTLs |
+| [Token Explosion](scenarios/incidents/real-world-incidents.md#incident-4-the-orphan-token-explosion) | 30-min latency | Avoid orphan tokens |
+| [Disable Disaster](scenarios/incidents/real-world-incidents.md#incident-5-the-secrets-engine-disable-disaster) | 18-hour recovery | Confirm before destructive ops |
+| [Lease Bomb](scenarios/incidents/real-world-incidents.md#incident-6-the-lease-bomb) | DB pool exhausted | Implement backoff logic |
+
+### Troubleshooting Guides
+
+- [Permission Denied (but policy looks correct)](scenarios/troubleshooting/production-troubleshooting.md#scenario-1-permission-denied-but-policy-looks-correct)
+- [Vault Is Responding Slowly](scenarios/troubleshooting/production-troubleshooting.md#scenario-2-vault-is-responding-slowly)
+- [Can't Renew Database Credentials](scenarios/troubleshooting/production-troubleshooting.md#scenario-3-application-cant-renew-database-credentials)
+- [Vault Won't Unseal](scenarios/troubleshooting/production-troubleshooting.md#scenario-4-vault-wont-unseal-after-restart)
+
+### Migration Playbooks
+
+- [Consul → Integrated Raft Storage](scenarios/migrations/migration-scenarios.md#migration-1-consul-storage-to-integrated-raft-storage)
+- [Shamir → Auto-Unseal (AWS KMS)](scenarios/migrations/migration-scenarios.md#migration-2-shamir-unseal-to-auto-unseal-aws-kms)
+- [Single Node → HA Cluster](scenarios/migrations/migration-scenarios.md#migration-3-single-node-to-ha-cluster)
+- [KV v1 → KV v2](scenarios/migrations/migration-scenarios.md#migration-4-kv-v1-to-kv-v2)
+
+### Production Patterns
+
+| Pattern | Do ✅ | Don't ❌ |
+|---------|-------|---------|
+| Auth | AppRole with short-lived Secret IDs | Long-lived tokens |
+| Secrets | Dynamic database credentials | Static passwords in KV |
+| Policies | Least privilege, templated | `path "*"` with sudo |
+| Operations | Automated backups + audit | "We'll do it later" |
+
+[View All Patterns →](scenarios/production-patterns/patterns-and-antipatterns.md)
 
 ---
 
