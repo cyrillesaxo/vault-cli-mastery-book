@@ -1,0 +1,38 @@
+# Vault files
+*.json.bak
+vault.log
+*.unseal
+
+# Secrets (never commit!)
+secrets.json
+*.pem
+*.key
+*.crt
+.env
+.env.*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Build artifacts
+dist/
+build/
+*.tar.gz
+*.zip
+
+# Test outputs
+test-results/
+coverage/
+
+# Temporary files
+tmp/
+temp/
+*.tmp
